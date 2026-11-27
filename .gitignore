@@ -1,0 +1,9 @@
+.gradle/
+build/
+*.log
+.DS_Store
+*.apk
+KeySign/
+*.jks
+*.keystore
+id_ed25519*

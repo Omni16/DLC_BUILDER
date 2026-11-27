@@ -1,0 +1,194 @@
+name: DLC BUILDER
+run-name: DLC BUILDER (${{ inputs.BUILD_TYPE || 'release' }} @ ${{ inputs.BRANCH || 'main' }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      BUILD_TYPE:
+        description: 'Loại APK muốn build (release / debug)'
+        required: true
+        type: choice
+        options:
+          - release
+          - debug
+        default: release
+      BRANCH:
+        description: 'Nhánh DLC cần clone để build'
+        required: true
+        type: string
+        default: main
+      PUSH_RELEASE:
+        description: 'Tự động tạo GitHub Release (kèm APK)'
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build DLC Application
+    runs-on: ubuntu-latest
+    env:
+      PRIVATE_REPO_KEY: ${{ secrets.PRIVATE_REPO_KEY }}
+      DLC_KEYSTORE_BASE64: ${{ secrets.DLC_KEYSTORE_BASE64 }}
+      DLC_STORE_PASSWORD: ${{ secrets.DLC_STORE_PASSWORD }}
+      DLC_KEY_ALIAS: ${{ secrets.DLC_KEY_ALIAS }}
+      DLC_KEY_PASSWORD: ${{ secrets.DLC_KEY_PASSWORD }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      BUILD_TYPE: ${{ inputs.BUILD_TYPE || 'release' }}
+      BRANCH: ${{ inputs.BRANCH || 'main' }}
+      PUSH_RELEASE: ${{ inputs.PUSH_RELEASE || false }}
+
+    steps:
+      - name: Checkout DLC_BUILDER
+        uses: actions/checkout@v4
+
+      - name: Maximize Build Disk Space
+        uses: AdityaGarg8/remove-unwanted-software@v5
+        with:
+          remove-dotnet: 'true'
+          remove-android: 'false'
+          remove-haskell: 'true'
+          remove-codeql: 'true'
+          remove-docker-images: 'true'
+          remove-large-packages: 'true'
+          remove-cached-tools: 'true'
+
+      - name: Configure SSH Agent and Deploy Key
+        run: |
+          if [ -z "$PRIVATE_REPO_KEY" ]; then
+            echo "::error::Secret PRIVATE_REPO_KEY is not configured! Cannot clone private repo Omni16/DLC."
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          echo "$PRIVATE_REPO_KEY" | base64 -d > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          eval "$(ssh-agent -s)"
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> $GITHUB_ENV
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> $GITHUB_ENV
+          ssh-add ~/.ssh/id_ed25519
+          ssh-keyscan -H github.com >> ~/.ssh/known_hosts
+          cat << 'EOF' > ~/.ssh/config
+          Host github.com
+            HostName github.com
+            User git
+            IdentityFile ~/.ssh/id_ed25519
+            IdentitiesOnly yes
+            StrictHostKeyChecking accept-new
+          EOF
+          chmod 600 ~/.ssh/config
+
+      - name: Clone Private DLC Repository
+        env:
+          GIT_SSH_COMMAND: "ssh -i /home/runner/.ssh/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+        run: |
+          git clone -b "$BRANCH" --depth=1 git@github.com:Omni16/DLC.git DLC_SOURCE
+          cd DLC_SOURCE
+          COMMIT_HASH=$(git rev-parse --short HEAD)
+          echo "DLC_COMMIT=$COMMIT_HASH" >> $GITHUB_ENV
+          echo "Cloned DLC @ commit $COMMIT_HASH on branch $BRANCH"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x DLC_SOURCE/gradlew
+
+      - name: Accept Android SDK Licenses
+        run: yes | sdkmanager --licenses || true
+
+      - name: Setup Signing Keystore
+        if: env.DLC_KEYSTORE_BASE64 != '' && env.DLC_STORE_PASSWORD != '' && env.DLC_KEY_ALIAS != '' && env.DLC_KEY_PASSWORD != ''
+        run: |
+          mkdir -p DLC_SOURCE/KeySign
+          echo "$DLC_KEYSTORE_BASE64" | base64 -d > DLC_SOURCE/KeySign/dlc.jks
+          cat <<EOF > DLC_SOURCE/KeySign/keystore.properties
+          storeFile=dlc.jks
+          storePassword=${DLC_STORE_PASSWORD}
+          keyAlias=${DLC_KEY_ALIAS}
+          keyPassword=${DLC_KEY_PASSWORD}
+          EOF
+          echo "Signing Keystore configured successfully."
+
+      - name: Build Debug APK
+        if: env.BUILD_TYPE == 'debug'
+        run: |
+          cd DLC_SOURCE
+          set -o pipefail
+          ./gradlew assembleDebug --no-daemon --stacktrace 2>&1 | tee ../debug_build.log
+
+      - name: Upload Debug APK Artifact
+        if: env.BUILD_TYPE == 'debug' && success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DLC-debug-apk
+          path: DLC_SOURCE/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Build Release APK
+        if: env.BUILD_TYPE == 'release'
+        run: |
+          cd DLC_SOURCE
+          set -o pipefail
+          ./gradlew assembleRelease --no-daemon --stacktrace 2>&1 | tee ../release_build.log
+
+      - name: Upload Release APK Artifact
+        if: env.BUILD_TYPE == 'release' && success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DLC-release-apk
+          path: DLC_SOURCE/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        if: env.PUSH_RELEASE == 'true' && success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}-${{ env.DLC_COMMIT }}
+          name: DLC Build #${{ github.run_number }} (${{ env.DLC_COMMIT }})
+          draft: false
+          prerelease: false
+          files: |
+            DLC_SOURCE/app/build/outputs/apk/debug/*.apk
+            DLC_SOURCE/app/build/outputs/apk/release/*.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Notify Telegram on Success
+        if: success() && env.TELEGRAM_BOT_TOKEN != '' && env.TELEGRAM_CHAT_ID != ''
+        run: |
+          curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -d chat_id="${TELEGRAM_CHAT_ID}" \
+            -d parse_mode="HTML" \
+            -d text="✅ <b>DLC Build Successful</b>%0A• Run: #${GITHUB_RUN_ID}%0A• Commit: <code>${DLC_COMMIT}</code>%0A• Type: ${BUILD_TYPE}%0A• Builder: <a href='https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}'>GitHub Actions</a>" > /dev/null
+
+      - name: Notify Telegram on Failure
+        if: failure() && env.TELEGRAM_BOT_TOKEN != '' && env.TELEGRAM_CHAT_ID != ''
+        run: |
+          LOG_FILE="build.log"
+          if [ -f "release_build.log" ]; then
+            LOG_FILE="release_build.log"
+          elif [ -f "debug_build.log" ]; then
+            LOG_FILE="debug_build.log"
+          fi
+          SUMMARY=$(grep -E "e: file://|FAILURE:|Execution failed|Caused by:" "$LOG_FILE" | head -n 30 || tail -n 25 "$LOG_FILE")
+          curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -d chat_id="${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=❌ DLC Build FAILED (${GITHUB_REPOSITORY})
+          https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+          ${SUMMARY}" > /dev/null
+
+      - name: Cleanup Security Credentials
+        if: always()
+        run: |
+          rm -rf ~/.ssh/id_ed25519 ~/.ssh/config DLC_SOURCE/KeySign
