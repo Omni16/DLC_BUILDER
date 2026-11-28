@@ -1,6 +1,7 @@
 .gradle/
 build/
 *.log
+__pycache__/
 .DS_Store
 *.apk
 KeySign/
