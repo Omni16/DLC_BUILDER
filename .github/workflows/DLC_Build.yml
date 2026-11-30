@@ -1,5 +1,5 @@
-name: DLC BUILDER
-run-name: DLC BUILDER (${{ inputs.BUILD_TYPE || 'release' }} @ ${{ inputs.REVISION || 'main' }})
+name: DLC_Build
+run-name: DLC_Build (${{ inputs.BUILD_TYPE || 'release' }} @ ${{ inputs.REVISION || 'main' }})
 
 on:
   workflow_dispatch:
