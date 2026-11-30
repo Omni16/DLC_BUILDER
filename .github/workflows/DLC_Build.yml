@@ -221,19 +221,21 @@ jobs:
 
       - name: Notify Telegram
         if: success() && env.TELEGRAM_BOT_TOKEN != '' && env.TELEGRAM_CHAT_ID != ''
-        env:
-          APK_URL: ${{ steps.apk.outputs.artifact-url }}
         shell: bash
         run: |
-          curl --fail --silent --show-error -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-            -d chat_id="$TELEGRAM_CHAT_ID" \
-            -d parse_mode="HTML" \
-            --data-urlencode "text=✅ <b>DLC Build Successful</b>
+          set -euo pipefail
+          apk="$(find "DLC_SOURCE/app/build/outputs/apk/$BUILD_TYPE" -maxdepth 1 -name '*.apk' -type f | head -n 1)"
+          [[ -f "$apk" ]] || { echo '::error::APK not found for Telegram upload'; exit 1; }
+          caption="✅ <b>DLC Build Successful</b>
           • Run: #${GITHUB_RUN_ID}
-          • Commit: <code>${DLC_COMMIT}</code>
+          • Ref: <code>${REVISION}</code> (<code>${DLC_COMMIT_SHORT}</code>)
           • Type: ${BUILD_TYPE}
-          • <a href='${APK_URL}'>Tải APK (ZIP)</a>
-          • <a href='https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}'>GitHub Actions</a>" > /dev/null
+          • <a href='https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}'>GitHub Actions</a>"
+          curl --fail --silent --show-error -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
+            --form-string "chat_id=${TELEGRAM_CHAT_ID}" \
+            -F "document=@${apk};filename=DLC-${BUILD_TYPE}-${DLC_COMMIT_SHORT}.apk" \
+            --form-string "parse_mode=HTML" \
+            --form-string "caption=${caption}" > /dev/null
 
       - name: Cleanup credentials
         if: always()
