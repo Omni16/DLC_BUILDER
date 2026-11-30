@@ -153,6 +153,14 @@ jobs:
           printf '%s' "$DLC_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/dlc-signing/dlc.p12"
           chmod 600 "$RUNNER_TEMP/dlc-signing/dlc.p12"
           echo "DLC_KEYSTORE_PATH=$RUNNER_TEMP/dlc-signing/dlc.p12" >> "$GITHUB_ENV"
+          keytool -list -keystore "$RUNNER_TEMP/dlc-signing/dlc.p12" \
+            -storepass "$DLC_STORE_PASSWORD" -alias "$DLC_KEY_ALIAS" >/dev/null
+          keystore_cert="$RUNNER_TEMP/dlc-signing/keystore-cert.pem"
+          keytool -exportcert -rfc -keystore "$RUNNER_TEMP/dlc-signing/dlc.p12" \
+            -storepass "$DLC_STORE_PASSWORD" -alias "$DLC_KEY_ALIAS" -file "$keystore_cert"
+          actual="$(openssl x509 -in "$keystore_cert" -noout -fingerprint -sha256 | sed 's/^[^=]*=//' | tr '[:lower:]' '[:upper:]' | tr -d ':[:space:]')"
+          expected="$(printf '%s' "$EXPECTED_CERT_SHA256" | tr '[:lower:]' '[:upper:]' | tr -d ':[:space:]')"
+          [[ "$actual" == "$expected" ]] || { echo '::error::Signing keystore certificate mismatch'; exit 1; }
       - name: Build APK
         working-directory: DLC_SOURCE
         shell: bash
@@ -170,11 +178,11 @@ jobs:
         run: |
           set -euo pipefail
           out="DLC_SOURCE/app/build/outputs/apk/$BUILD_TYPE"
-          apk="$(find "$out" -maxdepth 1 -name '*.apk' -type f -print -quit)"
-          [[ -n "$apk" ]]
-          DLC_KEYS_SOURCE/verify_apk.sh "$apk" | tee signature.txt
+          mapfile -t apks < <(find "$out" -maxdepth 1 -name '*.apk' -type f -print)
+          [[ ${#apks[@]} -eq 1 ]] || { echo "::error::Expected exactly one APK, found ${#apks[@]}"; exit 1; }
+          DLC_KEYS_SOURCE/verify_apk.sh "${apks[0]}" | tee signature.txt
           expected="$(printf '%s' "$EXPECTED_CERT_SHA256" | tr '[:lower:]' '[:upper:]' | tr -d ':[:space:]')"
-          keys_cert="$(openssl x509 -in DLC_KEYS_SOURCE/dlc.pem -noout -fingerprint -sha256 | sed 's/^sha256 Fingerprint=//I' | tr '[:lower:]' '[:upper:]' | tr -d ':[:space:]')"
+          keys_cert="$(openssl x509 -in DLC_KEYS_SOURCE/dlc.pem -noout -fingerprint -sha256 | sed 's/^[^=]*=//I' | tr '[:lower:]' '[:upper:]' | tr -d ':[:space:]')"
           [[ "$keys_cert" == "$expected" ]] || { echo "::error::DLC_Keys certificate differs from configured signing identity"; exit 1; }
       - name: Create checksums and provenance
         shell: bash
