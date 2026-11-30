@@ -176,6 +176,9 @@ jobs:
       - name: Verify APK signature and certificate
         shell: bash
         run: |
+          build_tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          [[ -x "$build_tools/apksigner" ]] || { echo '::error::apksigner not found in Android SDK'; exit 1; }
+          export PATH="$build_tools:$PATH"
           set -euo pipefail
           out="DLC_SOURCE/app/build/outputs/apk/$BUILD_TYPE"
           mapfile -t apks < <(find "$out" -maxdepth 1 -name '*.apk' -type f -print)
