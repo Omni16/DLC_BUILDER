@@ -24,8 +24,8 @@ permissions:
   contents: write
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.BUILD_TYPE || 'release' }}
+  cancel-in-progress: false
 
 jobs:
   build:
