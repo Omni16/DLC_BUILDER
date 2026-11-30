@@ -46,7 +46,7 @@ jobs:
       REVISION: ${{ inputs.REVISION || 'main' }}
       PUSH_RELEASE: ${{ inputs.PUSH_RELEASE || false }}
       ANDROID_NDK_HOME: ${{ github.workspace }}/.android-ndk-r30
-      DLC_DEPS_WORK: ${{ runner.temp }}/dlc-android-deps-src
+      DLC_DEPS_WORK: /tmp/dlc-android-deps-src
       JOBS: '2'
 
     steps:
