@@ -1,26 +1,27 @@
 name: DLC BUILDER
-run-name: DLC BUILDER (${{ inputs.BUILD_TYPE || 'release' }} @ ${{ inputs.BRANCH || 'main' }})
+run-name: DLC BUILDER (${{ inputs.BUILD_TYPE || 'release' }} @ ${{ inputs.REVISION || 'main' }})
 
 on:
   workflow_dispatch:
     inputs:
       BUILD_TYPE:
-        description: 'Loại APK muốn build (release / debug)'
+        description: 'Loại APK muốn build'
         required: true
         type: choice
-        options:
-          - release
-          - debug
+        options: [release, debug]
         default: release
-      BRANCH:
-        description: 'Nhánh DLC cần clone để build'
+      REVISION:
+        description: 'Branch, tag hoặc full commit SHA của DLC'
         required: true
         type: string
         default: main
       PUSH_RELEASE:
-        description: 'Tự động tạo GitHub Release (kèm APK)'
+        description: 'Tạo GitHub Release kèm APK, checksum và provenance'
         type: boolean
         default: false
+
+permissions:
+  contents: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -29,133 +30,191 @@ concurrency:
 jobs:
   build:
     name: Build DLC Application
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     env:
       PRIVATE_REPO_KEY: ${{ secrets.PRIVATE_REPO_KEY }}
+      DLC_KEYS_REPO_KEY: ${{ secrets.DLC_KEYS_REPO_KEY }}
       DLC_KEYSTORE_BASE64: ${{ secrets.DLC_KEYSTORE_BASE64 }}
       DLC_STORE_PASSWORD: ${{ secrets.DLC_STORE_PASSWORD }}
       DLC_KEY_ALIAS: ${{ secrets.DLC_KEY_ALIAS }}
       DLC_KEY_PASSWORD: ${{ secrets.DLC_KEY_PASSWORD }}
+      EXPECTED_CERT_SHA256: ${{ secrets.DLC_CERT_SHA256 }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       BUILD_TYPE: ${{ inputs.BUILD_TYPE || 'release' }}
-      BRANCH: ${{ inputs.BRANCH || 'main' }}
+      REVISION: ${{ inputs.REVISION || 'main' }}
       PUSH_RELEASE: ${{ inputs.PUSH_RELEASE || false }}
+      ANDROID_NDK_HOME: ${{ github.workspace }}/.android-ndk-r30
+      DLC_DEPS_WORK: ${{ runner.temp }}/dlc-android-deps-src
+      JOBS: '2'
 
     steps:
       - name: Checkout DLC_BUILDER
         uses: actions/checkout@v4
 
-      - name: Maximize Build Disk Space
-        uses: AdityaGarg8/remove-unwanted-software@v5
-        with:
-          remove-dotnet: 'true'
-          remove-android: 'false'
-          remove-haskell: 'true'
-          remove-codeql: 'true'
-          remove-docker-images: 'true'
-          remove-large-packages: 'true'
-          remove-cached-tools: 'true'
-
-      - name: Configure SSH Agent and Deploy Key
+      - name: Validate inputs and required secrets
+        shell: bash
         run: |
-          if [ -z "$PRIVATE_REPO_KEY" ]; then
-            echo "::error::Secret PRIVATE_REPO_KEY is not configured! Cannot clone private repo Omni16/DLC."
-            exit 1
-          fi
-          mkdir -p ~/.ssh
-          echo "$PRIVATE_REPO_KEY" | base64 -d > ~/.ssh/id_ed25519
+          set -euo pipefail
+          [[ "$BUILD_TYPE" == debug || "$BUILD_TYPE" == release ]]
+          [[ -n "$PRIVATE_REPO_KEY" ]] || { echo '::error::PRIVATE_REPO_KEY is required'; exit 1; }
+          [[ -n "$DLC_KEYS_REPO_KEY" ]] || { echo '::error::DLC_KEYS_REPO_KEY is required'; exit 1; }
+          for name in DLC_KEYSTORE_BASE64 DLC_STORE_PASSWORD DLC_KEY_ALIAS DLC_KEY_PASSWORD EXPECTED_CERT_SHA256; do
+            [[ -n "${!name}" ]] || { echo "::error::$name is required for every build"; exit 1; }
+          done
+
+      - name: Configure deploy key
+        shell: bash
+        run: |
+          set -euo pipefail
+          install -d -m 700 ~/.ssh
+          printf '%s' "$PRIVATE_REPO_KEY" | base64 --decode > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
-          eval "$(ssh-agent -s)"
-          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> $GITHUB_ENV
-          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> $GITHUB_ENV
-          ssh-add ~/.ssh/id_ed25519
-          ssh-keyscan -H github.com >> ~/.ssh/known_hosts
-          cat << 'EOF' > ~/.ssh/config
-          Host github.com
-            HostName github.com
-            User git
-            IdentityFile ~/.ssh/id_ed25519
-            IdentitiesOnly yes
-            StrictHostKeyChecking accept-new
-          EOF
-          chmod 600 ~/.ssh/config
+          ssh-keyscan -H github.com > ~/.ssh/known_hosts
 
-      - name: Clone Private DLC Repository
+      - name: Clone exact DLC revision
+        shell: bash
         env:
-          GIT_SSH_COMMAND: "ssh -i /home/runner/.ssh/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          GIT_SSH_COMMAND: ssh -i /home/runner/.ssh/id_ed25519 -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes
         run: |
-          git clone -b "$BRANCH" --depth=1 git@github.com:Omni16/DLC.git DLC_SOURCE
-          cd DLC_SOURCE
-          COMMIT_HASH=$(git rev-parse --short HEAD)
-          echo "DLC_COMMIT=$COMMIT_HASH" >> $GITHUB_ENV
-          echo "Cloned DLC @ commit $COMMIT_HASH on branch $BRANCH"
+          set -euo pipefail
+          git init DLC_SOURCE
+          git -C DLC_SOURCE remote add origin git@github.com:Omni16/DLC.git
+          git -C DLC_SOURCE fetch --depth=1 origin "$REVISION"
+          git -C DLC_SOURCE checkout --detach FETCH_HEAD
+          commit="$(git -C DLC_SOURCE rev-parse HEAD)"
+          echo "DLC_COMMIT=$commit" >> "$GITHUB_ENV"
+          echo "DLC_COMMIT_SHORT=${commit:0:12}" >> "$GITHUB_ENV"
+
+      - name: Clone DLC_Keys verification repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f ~/.ssh/id_ed25519
+          printf '%s' "$DLC_KEYS_REPO_KEY" | base64 --decode > ~/.ssh/id_ed25519_keys
+          chmod 600 ~/.ssh/id_ed25519_keys
+          GIT_SSH_COMMAND="ssh -i /home/runner/.ssh/id_ed25519_keys -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes" \
+            git clone --depth=1 git@github.com:Omni16/DLC_Keys.git DLC_KEYS_SOURCE
+          keys_commit="$(git -C DLC_KEYS_SOURCE rev-parse HEAD)"
+          echo "DLC_KEYS_COMMIT=$keys_commit" >> "$GITHUB_ENV"
+
+      - name: Destroy deploy keys
+        if: always()
+        shell: bash
+        run: rm -f ~/.ssh/id_ed25519 ~/.ssh/id_ed25519_keys ~/.ssh/known_hosts
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           java-version: '17'
-          distribution: 'temurin'
+          distribution: temurin
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Grant execute permission for gradlew
-        run: chmod +x DLC_SOURCE/gradlew
-
-      - name: Accept Android SDK Licenses
-        run: yes | sdkmanager --licenses || true
-
-      - name: Setup Signing Keystore
-        if: env.DLC_KEYSTORE_BASE64 != '' && env.DLC_STORE_PASSWORD != '' && env.DLC_KEY_ALIAS != '' && env.DLC_KEY_PASSWORD != ''
+      - name: Install native build tools and Android NDK r30
+        shell: bash
         run: |
-          mkdir -p DLC_SOURCE/KeySign
-          echo "$DLC_KEYSTORE_BASE64" | base64 -d > DLC_SOURCE/KeySign/dlc.jks
-          cat <<EOF > DLC_SOURCE/KeySign/keystore.properties
-          storeFile=dlc.jks
-          storePassword=${DLC_STORE_PASSWORD}
-          keyAlias=${DLC_KEY_ALIAS}
-          keyPassword=${DLC_KEY_PASSWORD}
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ninja-build cmake xz-utils
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/android-ndk-r30-linux.zip" \
+            https://dl.google.com/android/repository/android-ndk-r30-linux.zip
+          printf '%s  %s\n' '5107f898313790e449e87eee2183d9a20602dee9' "$RUNNER_TEMP/android-ndk-r30-linux.zip" | sha1sum --check
+          unzip -q "$RUNNER_TEMP/android-ndk-r30-linux.zip" -d "$RUNNER_TEMP/ndk"
+          mv "$RUNNER_TEMP/ndk/android-ndk-r30" "$ANDROID_NDK_HOME"
+
+      - name: Cache native dependencies
+        id: native-deps-cache
+        uses: actions/cache@v4
+        with:
+          path: DLC_SOURCE/core/android-deps
+          key: dlc-${{ runner.os }}-native-v3-ndk-r30-mbedtls-4.3.0-nghttp2-1.71.0-curl-8.23.0
+
+      - name: Build native dependencies
+        if: steps.native-deps-cache.outputs.cache-hit != 'true'
+        working-directory: DLC_SOURCE
+        env:
+          DLC_DEPS_OUT: ${{ github.workspace }}/DLC_SOURCE/core/android-deps
+        run: core/build_android_deps.sh
+
+      - name: Build and verify native engine
+        working-directory: DLC_SOURCE
+        env:
+          DLC_DEPS_OUT: ${{ github.workspace }}/DLC_SOURCE/core/android-deps
+        run: core/build_android.sh
+
+      - name: Configure protected-build signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          install -d -m 700 "$RUNNER_TEMP/dlc-signing"
+          printf '%s' "$DLC_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/dlc-signing/dlc.p12"
+          chmod 600 "$RUNNER_TEMP/dlc-signing/dlc.p12"
+          echo "DLC_KEYSTORE_PATH=$RUNNER_TEMP/dlc-signing/dlc.p12" >> "$GITHUB_ENV"
+      - name: Build APK
+        working-directory: DLC_SOURCE
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          if [[ "$BUILD_TYPE" == release ]]; then
+            ./gradlew --no-daemon --stacktrace testDebugUnitTest assembleRelease
+          else
+            ./gradlew --no-daemon --stacktrace testDebugUnitTest assembleDebug
+          fi
+
+      - name: Verify APK signature and certificate
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="DLC_SOURCE/app/build/outputs/apk/$BUILD_TYPE"
+          apk="$(find "$out" -maxdepth 1 -name '*.apk' -type f -print -quit)"
+          [[ -n "$apk" ]]
+          DLC_KEYS_SOURCE/verify_apk.sh "$apk" | tee signature.txt
+          expected="$(printf '%s' "$EXPECTED_CERT_SHA256" | tr '[:lower:]' '[:upper:]' | tr -d ':[:space:]')"
+          keys_cert="$(openssl x509 -in DLC_KEYS_SOURCE/dlc.pem -noout -fingerprint -sha256 | sed 's/^sha256 Fingerprint=//I' | tr '[:lower:]' '[:upper:]' | tr -d ':[:space:]')"
+          [[ "$keys_cert" == "$expected" ]] || { echo "::error::DLC_Keys certificate differs from configured signing identity"; exit 1; }
+      - name: Create checksums and provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="DLC_SOURCE/app/build/outputs/apk/$BUILD_TYPE"
+          (cd "$out" && sha256sum ./*.apk > SHA256SUMS)
+          cat > "$out/provenance.json" <<EOF
+          {"repository":"Omni16/DLC","commit":"$DLC_COMMIT","keys_repository":"Omni16/DLC_Keys","keys_commit":"$DLC_KEYS_COMMIT","builder_repository":"$GITHUB_REPOSITORY","builder_run_id":"$GITHUB_RUN_ID","build_type":"$BUILD_TYPE"}
           EOF
-          echo "Signing Keystore configured successfully."
+          cp signature.txt "$out/signature.txt" 2>/dev/null || true
 
-      - name: Build Debug APK
-        if: env.BUILD_TYPE == 'debug'
-        run: python3 build_with_telegram_log.py
-
-      - name: Build Release APK
-        if: env.BUILD_TYPE == 'release'
-        run: python3 build_with_telegram_log.py
-
-      - name: Upload APK Artifact
+      - name: Upload APK artifact
         id: apk
         uses: actions/upload-artifact@v4
         with:
-          name: DLC-${{ env.BUILD_TYPE }}-apk
-          path: DLC_SOURCE/app/build/outputs/apk/${{ env.BUILD_TYPE }}/*.apk
+          name: DLC-${{ env.BUILD_TYPE }}-${{ env.DLC_COMMIT_SHORT }}
+          path: |
+            DLC_SOURCE/app/build/outputs/apk/${{ env.BUILD_TYPE }}/*.apk
+            DLC_SOURCE/app/build/outputs/apk/${{ env.BUILD_TYPE }}/SHA256SUMS
+            DLC_SOURCE/app/build/outputs/apk/${{ env.BUILD_TYPE }}/provenance.json
+            DLC_SOURCE/app/build/outputs/apk/${{ env.BUILD_TYPE }}/signature.txt
           if-no-files-found: error
 
       - name: Create GitHub Release
-        if: env.PUSH_RELEASE == 'true' && success()
+        if: env.PUSH_RELEASE == 'true' && env.BUILD_TYPE == 'release'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ github.run_number }}-${{ env.DLC_COMMIT }}
-          name: DLC Build #${{ github.run_number }} (${{ env.DLC_COMMIT }})
-          draft: false
-          prerelease: false
-          files: |
-            DLC_SOURCE/app/build/outputs/apk/debug/*.apk
-            DLC_SOURCE/app/build/outputs/apk/release/*.apk
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: build-${{ github.run_number }}-${{ env.DLC_COMMIT_SHORT }}
+          name: DLC Build #${{ github.run_number }} (${{ env.DLC_COMMIT_SHORT }})
+          files: DLC_SOURCE/app/build/outputs/apk/release/*
 
-      - name: Notify Telegram on Success
+      - name: Notify Telegram
         if: success() && env.TELEGRAM_BOT_TOKEN != '' && env.TELEGRAM_CHAT_ID != ''
         env:
           APK_URL: ${{ steps.apk.outputs.artifact-url }}
+        shell: bash
         run: |
-          curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-            -d chat_id="${TELEGRAM_CHAT_ID}" \
+          curl --fail --silent --show-error -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            -d chat_id="$TELEGRAM_CHAT_ID" \
             -d parse_mode="HTML" \
             --data-urlencode "text=✅ <b>DLC Build Successful</b>
           • Run: #${GITHUB_RUN_ID}
@@ -164,24 +223,8 @@ jobs:
           • <a href='${APK_URL}'>Tải APK (ZIP)</a>
           • <a href='https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}'>GitHub Actions</a>" > /dev/null
 
-      - name: Notify Telegram on Failure
-        if: failure() && env.TELEGRAM_BOT_TOKEN != '' && env.TELEGRAM_CHAT_ID != ''
-        run: |
-          LOG_FILE="build.log"
-          if [ -f "release_build.log" ]; then
-            LOG_FILE="release_build.log"
-          elif [ -f "debug_build.log" ]; then
-            LOG_FILE="debug_build.log"
-          fi
-          SUMMARY=$(grep -E "e: file://|FAILURE:|Execution failed|Caused by:" "$LOG_FILE" | head -n 30 || tail -n 25 "$LOG_FILE")
-          curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-            -d chat_id="${TELEGRAM_CHAT_ID}" \
-            --data-urlencode "text=❌ DLC Build FAILED (${GITHUB_REPOSITORY})
-          https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
-
-          ${SUMMARY}" > /dev/null
-
-      - name: Cleanup Security Credentials
+      - name: Cleanup credentials
         if: always()
+        shell: bash
         run: |
-          rm -rf ~/.ssh/id_ed25519 ~/.ssh/config DLC_SOURCE/KeySign
+          rm -rf ~/.ssh/id_ed25519 ~/.ssh/id_ed25519_keys "$RUNNER_TEMP/dlc-signing" DLC_SOURCE/KeySign DLC_KEYS_SOURCE

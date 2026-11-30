@@ -1,27 +1,29 @@
-# Credit:
+# DLC BUILDER
 
-### Project Founders & Core Contributors:
-- **Zyomi16 / Zyimoka (Omni16)**: System Architecture, Military-Grade Cryptography & Security Vault, UI & Native Core Development.
-- **Kanade1102**: Lead Collaborator & Core Contributor.
+Cloud builder cho `Omni16/DLC`.
 
----
+Mọi build `debug` và `release` dùng cùng policy bảo vệ:
 
-## DLC BUILDER
+- checkout detached revision và ghi full commit SHA;
+- build native core cho `arm64-v8a` và `armeabi-v7a`;
+- stack protector, FORTIFY, hidden visibility, LTO, RELRO, immediate binding, non-executable stack và symbol stripping;
+- R8 optimize/obfuscate cùng resource shrinking;
+- ký ECDSA P-521 bằng signing identity trong GitHub Actions Secrets;
+- xác minh APK và certificate bằng `apksigner`;
+- xuất `SHA256SUMS`, `signature.txt`, `provenance.json`.
 
-Automated Cloud Builder Pipelines for DLC (Download Core) Android Application.
+`debug` ở đây là tên Android variant để tương thích công cụ; APK cloud không debuggable và không dùng debug key. Local unit-test/compile tasks không cần private signing key, nhưng mọi task đóng gói APK/AAB đều bắt buộc signing configuration.
 
-### Tính năng
-- **Chế độ Build**:
-  - `release`: Tối ưu hóa toàn diện, làm rối code và rút gọn tài nguyên bằng **R8 ProGuard**, tự động ký số cấp quân sự **ECDSA P-521 + SHA-512** (APK Signature Scheme v2/v3).
-  - `debug`: Biên dịch nhanh phục vụ kiểm thử và debug.
-- **Dọn đĩa tự động**: Giải phóng từ 50 – 80GB ổ cứng ảo trên GitHub Actions runner trước khi biên dịch.
-- **Bảo mật tuyệt đối**: Khóa bí mật và chứng chỉ ký được nạp tạm thời vào RAM từ GitHub Secrets và tự hủy ngay sau khi build xong.
-- **Phát hành**: Xuất APK hoàn chỉnh qua Artifacts hoặc tự động tạo GitHub Release.
+## Secrets bắt buộc
 
-### Nhận log build trực tiếp qua Telegram
+- `PRIVATE_REPO_KEY`: deploy key read-only của repository DLC.
+- `DLC_KEYS_REPO_KEY`: deploy key read-only riêng của repository DLC_Keys.
+- `DLC_KEYSTORE_BASE64`: keystore release dạng base64.
+- `DLC_STORE_PASSWORD`
+- `DLC_KEY_ALIAS`
+- `DLC_KEY_PASSWORD`
+- `DLC_CERT_SHA256`: fingerprint certificate mong đợi.
 
-Trong **Settings → Secrets and variables → Actions** của `Omni16/DLC_BUILDER`, đặt `TELEGRAM_BOT_TOKEN` bằng token của bot Telegram dùng để chạy `/build`, và `TELEGRAM_CHAT_ID` bằng ID chat nhận log. Bot phải có quyền gửi file vào chat đó. Dùng chat tin cậy vì log có thể chứa thông tin về mã nguồn riêng tư.
+`TELEGRAM_BOT_TOKEN` và `TELEGRAM_CHAT_ID` là tùy chọn. Khi được cấu hình, workflow gửi liên kết artifact và lượt chạy sau khi build thành công.
 
-`BUILD.yml` gửi file `.log` tích lũy mỗi 60 giây khi có dòng mới, rồi gửi file hoàn chỉnh khi Gradle kết thúc, kể cả khi build lỗi. File gồm stdout/stderr của Gradle cho cả `debug` và `release`; log setup và upload vẫn nằm trên GitHub Actions. Nếu thiếu secret hoặc Telegram từ chối file, build vẫn chạy và log vẫn xuất trên Actions.
-
-Sau khi build và upload thành công, bot gửi link **Tải APK (ZIP)** của đúng lượt build. Cần đăng nhập GitHub để tải; link hết hạn khi artifact bị xóa hoặc hết thời hạn lưu.
+R8/strip/hardening làm tăng chi phí phân tích nhưng không thể làm code phía client bí mật tuyệt đối. Pipeline không tuyên bố mã hóa DEX/APK khi không có encrypted runtime loader.
