@@ -130,7 +130,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: DLC_SOURCE/core/android-deps
-          key: dlc-${{ runner.os }}-native-v3-ndk-r30-mbedtls-4.3.0-nghttp2-1.71.0-curl-8.23.0
+          key: dlc-${{ runner.os }}-native-v4-ndk-r30-mbedtls-3.6.5-nghttp2-1.71.0-curl-8.23.0
 
       - name: Build native dependencies
         if: steps.native-deps-cache.outputs.cache-hit != 'true'
