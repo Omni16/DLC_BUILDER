@@ -46,7 +46,9 @@ jobs:
       REVISION: ${{ inputs.REVISION || 'main' }}
       PUSH_RELEASE: ${{ inputs.PUSH_RELEASE || false }}
       ANDROID_NDK_HOME: ${{ github.workspace }}/.android-ndk-r30
-      DLC_DEPS_WORK: /tmp/dlc-android-deps-src
+      DLC_DEPS_WORK: ${{ github.workspace }}/.dlc-android-deps-src
+      DLC_IMPERSONATE_WORK: ${{ github.workspace }}/.dlc-impersonate-src
+      DLC_TORRENT_WORK: ${{ github.workspace }}/.dlc-libtorrent-src
       JOBS: '2'
 
     steps:
@@ -125,19 +127,56 @@ jobs:
           unzip -q "$RUNNER_TEMP/android-ndk-r30-linux.zip" -d "$RUNNER_TEMP/ndk"
           mv "$RUNNER_TEMP/ndk/android-ndk-r30" "$ANDROID_NDK_HOME"
 
-      - name: Cache native dependencies
-        id: native-deps-cache
+      - name: Cache FFmpeg and codec dependencies
+        id: codec-deps-cache
         uses: actions/cache@v4
         with:
           path: DLC_SOURCE/core/android-deps
-          key: dlc-${{ runner.os }}-native-v4-ndk-r30-mbedtls-3.6.5-nghttp2-1.71.0-curl-8.23.0
+          key: dlc-${{ runner.os }}-codec-v3-ndk-r30-ffmpeg-7.1.1-shared-remux-v1-quickjs-2025-09-13
 
-      - name: Build native dependencies
-        if: steps.native-deps-cache.outputs.cache-hit != 'true'
+      - name: Cache curl-impersonate and BoringSSL
+        id: impersonate-deps-cache
+        uses: actions/cache@v4
+        with:
+          path: DLC_SOURCE/core/android-impersonate
+          key: dlc-${{ runner.os }}-transport-v1-ndk-r30-curl-impersonate-2.3.2-boringssl-chrome150
+
+      - name: Cache libtorrent and Boost headers
+        id: torrent-deps-cache
+        uses: actions/cache@v4
+        with:
+          path: DLC_SOURCE/core/android-libtorrent
+          key: dlc-${{ runner.os }}-torrent-v1-ndk-r30-libtorrent-2.0.16-boost-1.86.0
+
+      - name: Build FFmpeg and codec dependencies
+        if: steps.codec-deps-cache.outputs.cache-hit != 'true'
         working-directory: DLC_SOURCE
         env:
           DLC_DEPS_OUT: ${{ github.workspace }}/DLC_SOURCE/core/android-deps
         run: core/build_android_deps.sh
+
+      - name: Build curl-impersonate and BoringSSL
+        if: steps.impersonate-deps-cache.outputs.cache-hit != 'true'
+        working-directory: DLC_SOURCE
+        env:
+          DLC_IMPERSONATE_OUT: ${{ github.workspace }}/DLC_SOURCE/core/android-impersonate
+        run: core/build_android_impersonate.sh
+
+      - name: Build libtorrent and minimal Boost
+        if: steps.torrent-deps-cache.outputs.cache-hit != 'true'
+        working-directory: DLC_SOURCE
+        env:
+          DLC_TORRENT_OUT: ${{ github.workspace }}/DLC_SOURCE/core/android-libtorrent
+        run: core/build_android_libtorrent.sh
+
+      - name: Merge native dependency artifacts
+        working-directory: DLC_SOURCE
+        run: |
+          set -euo pipefail
+          for abi in arm64-v8a armeabi-v7a; do
+            cp -a "core/android-impersonate/$abi/." "core/android-deps/$abi/"
+            cp -a "core/android-libtorrent/$abi/." "core/android-deps/$abi/"
+          done
 
       - name: Build and verify native engine
         working-directory: DLC_SOURCE
